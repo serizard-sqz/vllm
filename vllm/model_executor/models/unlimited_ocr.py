@@ -33,10 +33,9 @@ runner reads to plumb per-request prefix lengths into the FlexAttention mask.
 
 The *vision encoder* (DeepEncoder's CLIP stage, head_dim 64) is unaffected and
 does not use R-SWA: it runs a single full-attention prefill pass. FlashAttention,
-Triton and torch SDPA all produce correct, equally fast results; only FlashInfer
-is incompatible (its ViT path asserts on the varlen cu_seqlens metadata that this
-CLIP encoder never builds). We default the encoder to FlashAttention and
-transparently fall back to it if FlashInfer is requested.
+    Triton and torch SDPA all produce correct, equally fast results; only FlashInfer
+    is incompatible (its ViT path asserts on the varlen cu_seqlens metadata that this
+    CLIP encoder never builds). We default the encoder to FlashAttention.
 
 To suppress repetition on long documents, use ``NGramPerReqLogitsProcessor`` from
 this module (same request-level processor as DeepSeek-OCR) with::
@@ -52,10 +51,15 @@ Image processing
 Unlimited-OCR supports up to 32 local crops (vs 6 for DeepSeek-OCR), i.e.
 ``dynamic_preprocess`` runs with ``max_num=32``.
 
-Multi-image requests fall back to non-crop mode: crop ("gundam") mode is only
-used for single-image input. DeepSeek-OCR does *not* have this restriction.
+This build supports Unlimited-OCR visual-token pruning: the processor emits the
+per-image placeholder/keep count and the model prunes the assembled vision
+embeddings to the same count while keeping row newlines and the final view
+separator.
 
-Because that fallback makes the per-image processor output depend on *how many*
+Multi-image requests use non-crop mode: crop ("gundam") mode is only used for
+single-image input. DeepSeek-OCR does *not* have this restriction.
+
+Because that mode switch makes the per-image processor output depend on *how many*
 images are in the request, it breaks the assumption behind vLLM's per-item
 multimodal processing cache (``MultiModalProcessorOnlyCache``). We handle this
 the same way ``DeepseekVL2MultiModalProcessor`` does: only the single-image case
@@ -85,6 +89,11 @@ from vllm.transformers_utils.processors.deepseek_ocr import (
     CROP_MODE,
     IMAGE_SIZE,
     count_tiles,
+    get_pruned_deepseek_ocr_visual_token_count,
+)
+from vllm.transformers_utils.processors.unlimited_ocr import (
+    UNLIMITED_OCR_MAX_CROPS,
+    get_unlimited_ocr_retention_ratio_for_upper_bound,
 )
 
 from .deepseek_ocr import (
@@ -101,7 +110,7 @@ __all__ = [
 ]
 
 # Unlimited-OCR supports up to 32 local crops (vs 6 for DeepSeek-OCR).
-_UNLIMITED_OCR_MAX_CROPS = 32
+_UNLIMITED_OCR_MAX_CROPS = UNLIMITED_OCR_MAX_CROPS
 
 
 class UnlimitedOCRProcessingInfo(DeepseekOCRProcessingInfo):
@@ -163,13 +172,20 @@ class UnlimitedOCRProcessingInfo(DeepseekOCRProcessingInfo):
         else:
             local_views_tokens = 0
 
-        return global_views_tokens + local_views_tokens + 1
+        total_tokens = global_views_tokens + local_views_tokens + 1
+        return get_pruned_deepseek_ocr_visual_token_count(
+            total_tokens=total_tokens,
+            global_side=h,
+            patch_side=h2,
+            width_tiles=num_width_tiles,
+            height_tiles=num_height_tiles,
+            retention_ratio=get_unlimited_ocr_retention_ratio_for_upper_bound(),
+        )
 
     def get_image_size_with_most_features(self) -> ImageSize:
-        # With max_crops=32, the widest possible grid is 4×8 (aspect ratio 1:2).
-        # A 2560×5120 image (4×640 × 8×640) selects exactly 4×8=32 tiles and
-        # produces the maximum token count.
-        return ImageSize(width=640 * 4, height=640 * 8)
+        # With max_crops=32, an extreme 1×32 grid produces the largest number of
+        # image tokens because each local row carries a newline token.
+        return ImageSize(width=IMAGE_SIZE, height=IMAGE_SIZE * _UNLIMITED_OCR_MAX_CROPS)
 
 
 class UnlimitedOCRMultiModalProcessor(DeepseekOCRMultiModalProcessor):
@@ -203,18 +219,13 @@ class UnlimitedOCRMultiModalProcessor(DeepseekOCRMultiModalProcessor):
             if isinstance(images, ImageEmbeddingItems):
                 num_image_tokens = images.get_feature_size(item_idx)
             else:
-                size = images.get_image_size(item_idx)
-
-                # Disable crop mode for multi-image input.
-                # UnlimitedOCRProcessor.tokenize_with_images applies the same
-                # fallback, so both paths must agree on the effective crop flag.
-                effective_cropping = CROP_MODE and len(images) == 1
-
-                num_image_tokens = self.info.get_num_image_tokens(
-                    image_width=size.width,
-                    image_height=size.height,
-                    cropping=effective_cropping,
-                )
+                out_item = out_mm_kwargs["image"][item_idx]
+                if "visual_token_keep_counts" not in out_item:
+                    raise ValueError(
+                        "Unlimited-OCR pixel inputs require "
+                        "visual_token_keep_counts from the image processor"
+                    )
+                num_image_tokens = int(out_item["visual_token_keep_counts"].data)
             return [image_token_id] * num_image_tokens
 
         return [

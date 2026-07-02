@@ -56,6 +56,7 @@ from vllm.transformers_utils.processors.deepseek_ocr import (
     IMAGE_SIZE,
     DeepseekOCRProcessor,
     count_tiles,
+    get_pruned_deepseek_ocr_visual_token_count,
 )
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.v1.sample.logits_processor import (
@@ -96,6 +97,7 @@ class DeepseekOCRImagePixelInputs(TensorSchema):
         TensorShape("bnp", 3, "image_size", "image_size", dynamic_dims={"bnp"}),
     ]
     images_spatial_crop: Annotated[torch.Tensor, TensorShape("bn", 2)]
+    visual_token_keep_counts: Annotated[torch.Tensor | None, TensorShape("bn")]
 
 
 class NoRepeatNGramLogitsProcessor:
@@ -320,6 +322,7 @@ class DeepseekOCRMultiModalProcessor(
             images_crop=MultiModalFieldConfig.flat_from_sizes(
                 "image", patches_per_image
             ),
+            visual_token_keep_counts=MultiModalFieldConfig.batched("image"),
         )
 
     def _get_prompt_updates(
@@ -341,13 +344,18 @@ class DeepseekOCRMultiModalProcessor(
             if isinstance(images, ImageEmbeddingItems):
                 num_image_tokens = images.get_feature_size(item_idx)
             else:
-                size = images.get_image_size(item_idx)
-
-                num_image_tokens = self.info.get_num_image_tokens(
-                    image_width=size.width,
-                    image_height=size.height,
-                    cropping=CROP_MODE,
-                )
+                out_item = out_mm_kwargs["image"][item_idx]
+                if "visual_token_keep_counts" in out_item:
+                    num_image_tokens = int(
+                        out_item["visual_token_keep_counts"].data
+                    )
+                else:
+                    size = images.get_image_size(item_idx)
+                    num_image_tokens = self.info.get_num_image_tokens(
+                        image_width=size.width,
+                        image_height=size.height,
+                        cropping=CROP_MODE,
+                    )
             return [image_token_id] * num_image_tokens
 
         return [
@@ -457,6 +465,7 @@ class DeepseekOCRForCausalLM(
         pixel_values = kwargs.pop("pixel_values", None)
         images_spatial_crop = kwargs.pop("images_spatial_crop", None)
         images_crop = kwargs.pop("images_crop", None)
+        visual_token_keep_counts = kwargs.pop("visual_token_keep_counts", None)
 
         if pixel_values is None or torch.sum(pixel_values).item() == 0:
             return None
@@ -473,6 +482,7 @@ class DeepseekOCRForCausalLM(
             data=pixel_values,
             images_crop=images_crop,
             images_spatial_crop=images_spatial_crop,
+            visual_token_keep_counts=visual_token_keep_counts,
             resolve_bindings={
                 "base_size": base_size,
                 "image_size": image_size,
@@ -538,11 +548,133 @@ class DeepseekOCRForCausalLM(
         features = torch.cat([features, newline], dim=1)
         return features.view(-1, dim)
 
+    def _get_visual_token_retention_ratio(self) -> float:
+        """Return visual-token retention ratio for optional OCR token pruning.
+
+        Base DeepSeek-OCR keeps all tokens. Subclasses can override this to
+        enable fixed-ratio pruning while preserving the shared image layout.
+        """
+        return 1.0
+
+    def _get_unprunable_visual_token_indices(
+        self,
+        *,
+        num_tokens: int,
+        width_tiles: int,
+        height_tiles: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Indices of newline/view-separator tokens that must be retained."""
+        is_tiled = width_tiles > 1 or height_tiles > 1
+        indices: list[torch.Tensor] = []
+        offset = 0
+
+        if is_tiled:
+            local_row_len = width_tiles * self.patch_side + 1
+            local_rows = height_tiles * self.patch_side
+            indices.append(
+                torch.arange(
+                    local_row_len - 1,
+                    local_rows * local_row_len,
+                    local_row_len,
+                    device=device,
+                    dtype=torch.long,
+                )
+            )
+            offset = local_rows * local_row_len
+
+        global_row_len = self.image_side + 1
+        indices.append(
+            torch.arange(
+                offset + global_row_len - 1,
+                offset + self.image_side * global_row_len,
+                global_row_len,
+                device=device,
+                dtype=torch.long,
+            )
+        )
+        indices.append(torch.tensor([num_tokens - 1], device=device, dtype=torch.long))
+
+        return torch.cat(indices)
+
+    def _maybe_prune_visual_embeddings(
+        self,
+        embeddings: torch.Tensor,
+        crop_shape: torch.Tensor,
+        target_token_count: int | None = None,
+    ) -> torch.Tensor:
+        """Apply visual-token pruning to an assembled image sequence.
+
+        The selection policy keeps all structural row/view tokens, then keeps
+        the highest-L2-norm visual tokens until the requested retention target is
+        reached. Kept tokens remain in their original order, preserving the
+        model's positional layout.
+        """
+        width_tiles = int(crop_shape[0].item())
+        height_tiles = int(crop_shape[1].item())
+        num_tokens = embeddings.shape[0]
+        if target_token_count is None:
+            retention_ratio = self._get_visual_token_retention_ratio()
+            if retention_ratio >= 1.0:
+                return embeddings
+            target_tokens = get_pruned_deepseek_ocr_visual_token_count(
+                total_tokens=num_tokens,
+                global_side=self.image_side,
+                patch_side=self.patch_side,
+                width_tiles=width_tiles,
+                height_tiles=height_tiles,
+                retention_ratio=retention_ratio,
+            )
+        else:
+            target_tokens = int(target_token_count)
+
+        if target_tokens >= num_tokens:
+            if target_tokens > num_tokens:
+                raise ValueError(
+                    "visual token keep count exceeds assembled embeddings: "
+                    f"{target_tokens} > {num_tokens}"
+                )
+            return embeddings
+
+        unprunable_indices = self._get_unprunable_visual_token_indices(
+            num_tokens=num_tokens,
+            width_tiles=width_tiles,
+            height_tiles=height_tiles,
+            device=embeddings.device,
+        )
+        if target_tokens < int(unprunable_indices.numel()):
+            raise ValueError(
+                "visual token keep count is smaller than the structural OCR "
+                "tokens that must be retained: "
+                f"{target_tokens} < {int(unprunable_indices.numel())}"
+            )
+        keep_mask = torch.zeros(num_tokens, dtype=torch.bool, device=embeddings.device)
+        keep_mask[unprunable_indices] = True
+
+        prunable_indices = torch.nonzero(~keep_mask, as_tuple=False).flatten()
+        num_prunable_to_keep = target_tokens - int(unprunable_indices.numel())
+        if num_prunable_to_keep > 0:
+            if num_prunable_to_keep >= prunable_indices.numel():
+                keep_mask[prunable_indices] = True
+            else:
+                importance = embeddings[prunable_indices].norm(dim=-1)
+                selected = torch.topk(
+                    importance,
+                    k=num_prunable_to_keep,
+                    largest=True,
+                    sorted=False,
+                ).indices
+                keep_mask[prunable_indices[selected]] = True
+
+        keep_indices = torch.nonzero(keep_mask, as_tuple=False).flatten()
+        return embeddings.index_select(0, keep_indices)
+
     def _pixel_values_to_embedding(
         self,
         pixel_values: torch.Tensor,
         images_crop: torch.Tensor,
         images_spatial_crop: torch.Tensor,
+        visual_token_keep_counts: torch.Tensor | None = None,
     ) -> NestedTensors:
         images_in_this_batch = []
 
@@ -567,7 +699,18 @@ class DeepseekOCRForCausalLM(
                     [global_features, self.view_seperator[None, :]], dim=0
                 )
 
-            images_in_this_batch.append(combined)
+            target_token_count = (
+                None
+                if visual_token_keep_counts is None
+                else int(visual_token_keep_counts[jdx].item())
+            )
+            images_in_this_batch.append(
+                self._maybe_prune_visual_embeddings(
+                    combined,
+                    crop_shape,
+                    target_token_count=target_token_count,
+                )
+            )
 
         return images_in_this_batch
 
@@ -577,11 +720,15 @@ class DeepseekOCRForCausalLM(
         pixel_values = image_input.data
         images_crop = image_input.images_crop
         images_spatial_crop = image_input.images_spatial_crop.to(dtype=torch.long)
+        visual_token_keep_counts = image_input.get("visual_token_keep_counts")
+        if visual_token_keep_counts is not None:
+            visual_token_keep_counts = visual_token_keep_counts.to(dtype=torch.long)
 
         vision_features = self._pixel_values_to_embedding(
             pixel_values=pixel_values,
             images_crop=images_crop,
             images_spatial_crop=images_spatial_crop,
+            visual_token_keep_counts=visual_token_keep_counts,
         )
 
         return vision_features
@@ -658,6 +805,7 @@ class DeepseekOCRForCausalLM(
     def _get_num_input_output_tokens(
         self,
         image_spatial_crop: torch.Tensor | None = None,
+        visual_token_keep_count: int | None = None,
     ) -> tuple[int, int, int, int]:
         """
         Return (num_input_tokens, num_output_tokens, global_output_token,
@@ -678,12 +826,30 @@ class DeepseekOCRForCausalLM(
             num_input_tokens += num_patches * (local_input_side**2)
 
         global_output_token = self.global_image_output_token
-        num_output_tokens = global_output_token
+        num_output_tokens = global_output_token + 1
 
         local_output_token = 0
         if is_tiled:
+            width_tiles = int(image_spatial_crop[0].item())
+            height_tiles = int(image_spatial_crop[1].item())
             local_output_token = num_patches * self.single_patch_output_token
-            num_output_tokens += local_output_token
+            local_assembled_tokens = (height_tiles * self.patch_side) * (
+                width_tiles * self.patch_side + 1
+            )
+            num_output_tokens += local_assembled_tokens
+
+        if visual_token_keep_count is not None:
+            if visual_token_keep_count <= 0:
+                raise ValueError(
+                    "visual_token_keep_count must be positive, got "
+                    f"{visual_token_keep_count}"
+                )
+            if visual_token_keep_count > num_output_tokens:
+                raise ValueError(
+                    "visual_token_keep_count exceeds raw OCR visual tokens: "
+                    f"{visual_token_keep_count} > {num_output_tokens}"
+                )
+            num_output_tokens = visual_token_keep_count
 
         return (
             num_input_tokens,
@@ -719,13 +885,22 @@ class DeepseekOCRForCausalLM(
         mm_kwargs: dict[str, Any],
     ) -> list[EncoderItemSpec]:
         item_specs = []
-        for image_spatial_crop in mm_kwargs["images_spatial_crop"]:
+        visual_token_keep_counts = mm_kwargs.get("visual_token_keep_counts")
+        for idx, image_spatial_crop in enumerate(mm_kwargs["images_spatial_crop"]):
+            visual_token_keep_count = (
+                None
+                if visual_token_keep_counts is None
+                else int(visual_token_keep_counts[idx].item())
+            )
             (
                 num_input_tokens,
                 num_output_tokens,
                 global_output_token,
                 local_output_token,
-            ) = self._get_num_input_output_tokens(image_spatial_crop)
+            ) = self._get_num_input_output_tokens(
+                image_spatial_crop,
+                visual_token_keep_count=visual_token_keep_count,
+            )
             item_specs.append(
                 EncoderItemSpec(
                     input_size=num_input_tokens,
@@ -744,13 +919,17 @@ class DeepseekOCRForCausalLM(
         pixel_values = mm_kwargs["pixel_values"]
         images_crop = mm_kwargs["images_crop"]
         images_spatial_crop = mm_kwargs["images_spatial_crop"]
+        visual_token_keep_counts = mm_kwargs.get("visual_token_keep_counts")
 
         if len(indices) == 0:
-            return {
+            selected = {
                 "pixel_values": pixel_values[:0],
                 "images_crop": images_crop[:0],
                 "images_spatial_crop": images_spatial_crop[:0],
             }
+            if visual_token_keep_counts is not None:
+                selected["visual_token_keep_counts"] = visual_token_keep_counts[:0]
+            return selected
 
         is_tiled = (images_spatial_crop[:, 0] > 1) | (images_spatial_crop[:, 1] > 1)
         patches_per_image = torch.where(is_tiled, images_spatial_crop.prod(dim=-1), 0)
@@ -763,12 +942,15 @@ class DeepseekOCRForCausalLM(
             [images_crop[cum_patches[i] : cum_patches[i + 1]] for i in indices]
         )
         selected_sp = images_spatial_crop[indices]
-
-        return {
+        selected = {
             "pixel_values": selected_pv,
             "images_crop": selected_ic,
             "images_spatial_crop": selected_sp,
         }
+        if visual_token_keep_counts is not None:
+            selected["visual_token_keep_counts"] = visual_token_keep_counts[indices]
+
+        return selected
 
     def prepare_encoder_cudagraph_capture_inputs(
         self,
@@ -903,6 +1085,7 @@ class DeepseekOCRForCausalLM(
                 data=mm_kwargs["pixel_values"],
                 images_crop=mm_kwargs["images_crop"],
                 images_spatial_crop=mm_kwargs["images_spatial_crop"],
+                visual_token_keep_counts=mm_kwargs.get("visual_token_keep_counts"),
             )
             vision_embeddings = self._process_image_input(image_input)
             return torch.cat(vision_embeddings, dim=0)
@@ -947,6 +1130,7 @@ class DeepseekOCRForCausalLM(
         n_embed = output.shape[-1]
 
         images_spatial_crop = batch_mm_kwargs["images_spatial_crop"]
+        visual_token_keep_counts = batch_mm_kwargs.get("visual_token_keep_counts")
         is_tiled = (images_spatial_crop[:, 0] > 1) | (images_spatial_crop[:, 1] > 1)
         num_patches = [
             int(np) for np in torch.where(is_tiled, images_spatial_crop.prod(dim=-1), 0)
@@ -985,4 +1169,14 @@ class DeepseekOCRForCausalLM(
             single_image_output.append(self.view_seperator[None, :])
 
             # 4. Save final outputs for each image.
-            dest[idx] = torch.cat(single_image_output, dim=0)
+            combined = torch.cat(single_image_output, dim=0)
+            target_token_count = (
+                None
+                if visual_token_keep_counts is None
+                else int(visual_token_keep_counts[i].item())
+            )
+            dest[idx] = self._maybe_prune_visual_embeddings(
+                combined,
+                images_spatial_crop[i],
+                target_token_count=target_token_count,
+            )

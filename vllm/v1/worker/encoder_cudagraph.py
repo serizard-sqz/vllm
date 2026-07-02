@@ -608,12 +608,11 @@ class EncoderCudaGraphManager:
                 self.graph_misses += len(batch_orig_indices)
                 with torch.inference_mode():
                     raw = self.model.encoder_eager_forward(batch_mm_kwargs)
-                per_item_total = [
-                    per_item_global_tokens[i] + per_item_local_tokens[i] + 1
-                    for i in batch_orig_indices
-                ]
                 scatter_output_slices(
-                    raw, batch_orig_indices, per_item_total, outputs_by_orig_idx
+                    raw,
+                    batch_orig_indices,
+                    per_item_total_tokens,
+                    outputs_by_orig_idx,
                 )
                 continue
 
@@ -660,7 +659,7 @@ class EncoderCudaGraphManager:
             self.model.postprocess_encoder_output(
                 global_output,
                 batch_orig_indices,
-                per_item_global_tokens,
+                per_item_total_tokens,
                 outputs_by_orig_idx,
                 clone=True,
                 batch_mm_kwargs=batch_mm_kwargs,

@@ -27,6 +27,37 @@ MIN_CROPS = 2
 MAX_CROPS = 6  # max:9; If your GPU memory is small, it is recommended to set it to 6.
 
 
+def get_pruned_deepseek_ocr_visual_token_count(
+    *,
+    total_tokens: int,
+    global_side: int,
+    patch_side: int,
+    width_tiles: int,
+    height_tiles: int,
+    retention_ratio: float,
+) -> int:
+    """Return the fixed-ratio visual-token count for DeepSeek-OCR layouts.
+
+    The OCR image layout inserts one newline token per global row, one newline
+    token per local tiled row, and one final view separator. Those structural
+    tokens are treated as unprunable so row/view boundaries remain well-formed.
+    """
+    if retention_ratio >= 1.0:
+        return total_tokens
+    if retention_ratio <= 0.0:
+        raise ValueError(
+            f"retention_ratio must be in (0, 1], got {retention_ratio}"
+        )
+
+    is_tiled = width_tiles > 1 or height_tiles > 1
+    unprunable_tokens = global_side + 1  # global row newlines + view separator
+    if is_tiled:
+        unprunable_tokens += height_tiles * patch_side
+
+    target_tokens = int(total_tokens * retention_ratio)
+    return min(total_tokens, max(unprunable_tokens, target_tokens))
+
+
 def find_closest_aspect_ratio(aspect_ratio, target_ratios, width, height, image_size):
     best_ratio_diff = float("inf")
     best_ratio = (1, 1)
@@ -280,6 +311,9 @@ class DeepseekOCRProcessor(ProcessorMixin):
                 images_seq_mask=images_seq_mask,
                 images_spatial_crop=images_spatial_crop,
                 num_image_tokens=num_image_tokens,
+                visual_token_keep_counts=torch.tensor(
+                    num_image_tokens, dtype=torch.long
+                ),
             ),
             tensor_type="pt",
         )
@@ -300,6 +334,48 @@ class DeepseekOCRProcessor(ProcessorMixin):
         )
 
         return prepare
+
+    def _get_num_image_tokens_from_crop_ratio(
+        self,
+        num_width_tiles: int,
+        num_height_tiles: int,
+    ) -> int:
+        num_queries = math.ceil(
+            (self.image_size // self.patch_size) / self.downsample_ratio
+        )
+        num_queries_base = math.ceil(
+            (self.base_size // self.patch_size) / self.downsample_ratio
+        )
+
+        num_tokens_base = (
+            (num_queries_base * (num_queries_base + 1))
+            if self.strategy == "v1"
+            else num_queries_base * num_queries_base
+        )
+        num_image_tokens = num_tokens_base + 1
+
+        if num_width_tiles > 1 or num_height_tiles > 1:
+            num_tokens_per_row = (
+                num_queries * num_width_tiles + 1
+                if self.strategy == "v1"
+                else num_queries * num_width_tiles
+            )
+            num_image_tokens += num_tokens_per_row * (
+                num_queries * num_height_tiles
+            )
+
+        return num_image_tokens
+
+    def _get_visual_token_keep_count(
+        self,
+        image: Image.Image,
+        num_width_tiles: int,
+        num_height_tiles: int,
+    ) -> int:
+        return self._get_num_image_tokens_from_crop_ratio(
+            num_width_tiles,
+            num_height_tiles,
+        )
 
     def tokenize_with_images(
         self,
@@ -356,29 +432,12 @@ class DeepseekOCRProcessor(ProcessorMixin):
                 for cropped_image in images_crop_raw:
                     images_crop_list.append(self.image_transform(cropped_image))
 
-            num_queries = math.ceil(
-                (self.image_size // self.patch_size) / self.downsample_ratio
+            image_token_count = self._get_visual_token_keep_count(
+                image,
+                num_width_tiles,
+                num_height_tiles,
             )
-            num_queries_base = math.ceil(
-                (self.base_size // self.patch_size) / self.downsample_ratio
-            )
-
-            num_tokens_base = (
-                (num_queries_base * (num_queries_base + 1))
-                if self.strategy == "v1"
-                else num_queries_base * num_queries_base
-            )
-            tokenized_image = [self.image_token_id] * num_tokens_base
-
-            tokenized_image += [self.image_token_id]
-            if num_width_tiles > 1 or num_height_tiles > 1:
-                num_tokens_per_row = (
-                    num_queries * num_width_tiles + 1
-                    if self.strategy == "v1"
-                    else num_queries * num_width_tiles
-                )
-                local_row = [self.image_token_id] * num_tokens_per_row
-                tokenized_image += local_row * (num_queries * num_height_tiles)
+            tokenized_image = [self.image_token_id] * image_token_count
             tokenized_str += tokenized_image
             images_seq_mask += [True] * len(tokenized_image)
             num_image_tokens.append(len(tokenized_image))
